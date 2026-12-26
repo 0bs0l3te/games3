@@ -1,0 +1,31 @@
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+
+# WebAssembly files
+/index.wasm
+  Content-Type: application/wasm
+/index.wasm.part*
+  Content-Type: application/wasm
+
+# Godot PCK files
+/index.pck
+  Content-Type: application/octet-stream
+/index.pck.part*
+  Content-Type: application/octet-stream
+
+# JavaScript files
+/index.js
+  Content-Type: application/javascript
+/index.worker.js
+  Content-Type: application/javascript
+
+# Other assets
+/*.data
+  Content-Type: application/octet-stream
+/*.data.part*
+  Content-Type: application/octet-stream
+/*.framework.js
+  Content-Type: application/javascript
+/*.loader.js
+  Content-Type: application/javascript

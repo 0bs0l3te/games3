@@ -1,0 +1,9 @@
+# Cloudflare Pages: serve asset files directly, SPA fallback for rest
+/index.wasm*  200
+/index.pck*   200
+/index.js     200
+/index.worker.js  200
+/*.wasm       200
+/*.pck        200
+/*.worker.js  200
+/*            /index.html   200
