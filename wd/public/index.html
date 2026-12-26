@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Site Downloader</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;background:#1e1e1e;color:#ddd}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px;background:#2a2a2a;border-bottom:1px solid #111}
+button,select,input{font:inherit;padding:5px 8px;background:#3a3a3a;color:#eee;border:1px solid #555;border-radius:4px}
+button:disabled{opacity:.5}
+#ref{flex:1;min-width:220px}
+main{flex:1;display:flex;min-height:0}
+#preview{flex:1;border:0;background:#fff;min-width:0}
+#side{width:320px;overflow:auto;border-left:1px solid #111;padding:8px}
+#side h3{margin:4px 0 8px;font-size:14px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+#missing{padding:0;margin:0}
+#missing li{list-style:none;margin-bottom:8px;padding:6px;background:#2a2a2a;border-radius:4px;word-break:break-all}
+.sub{font-size:12px;color:#999}
+.hint{font-size:12px;color:#aaa;margin:0 0 8px}
+.st{font-size:12px;color:#aaa}
+.st.recovered{color:#7d7}
+.st.not-found,.st.unreachable{color:#e88}
+#console{height:220px;display:flex;flex-direction:column;border-top:1px solid #111;background:#121212}
+#console[hidden]{display:none}
+#conBar{display:flex;gap:8px;padding:4px}
+#logs{flex:1;overflow:auto;font:12px ui-monospace,monospace;padding:6px;white-space:pre-wrap}
+.log-warn{color:#eb4}.log-error{color:#f77}.log-info{color:#9cf}.log-log,.log-debug{color:#ccc}
+@media (max-width:800px){main{flex-direction:column}#side{width:auto;max-height:35vh;border-left:0;border-top:1px solid #111}}
+</style>
+</head>
+<body>
+<header>
+  <input id="ref" placeholder="Site URL, e.g. https://example.com/game/">
+  <button id="go">Download site</button>
+  <button id="reload">Reload page</button>
+  <button id="toggleConsole">Console</button>
+</header>
+<main>
+  <iframe id="preview" title="Preview"></iframe>
+  <section id="side">
+    <h3>
+      <span id="missingTitle">Missing dependencies (0)</span>
+    </h3>
+    <p class="hint">Enter the site link and click Download site. You will be asked for a folder to save the site into.</p>
+    <ul id="missing"></ul>
+  </section>
+</main>
+<section id="console" hidden>
+  <div id="conBar">
+    <button id="clearLogs">Clear</button>
+  </div>
+  <div id="logs"></div>
+</section>
+
+<script>
+const CACHE = 'inspector-files';
+const PREFIX = '/play/';
+const $ = (id) => document.getElementById(id);
+
+const MIME = {html:'text/html',htm:'text/html',js:'text/javascript',mjs:'text/javascript',css:'text/css',json:'application/json',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',svg:'image/svg+xml',mp3:'audio/mpeg',ogg:'audio/ogg',wav:'audio/wav',m4a:'audio/mp4',mp4:'video/mp4',webm:'video/webm',woff:'font/woff',woff2:'font/woff2',ttf:'font/ttf',otf:'font/otf',wasm:'application/wasm',txt:'text/plain',xml:'application/xml'};
+
+const missing = new Map();   // local path -> entry
+let refBase = '';
+
+function mime(p) {
+  return MIME[(p.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+}
+async function saveConfig() {
+  if (!refBase) return;
+  const c = await caches.open(CACHE);
+  await c.put('/__config', new Response(JSON.stringify({ refBase }), { headers: { 'Content-Type': 'application/json' } }));
+}
+function keyFor(local) {
+  return PREFIX + local.split('/').map(encodeURIComponent).join('/');
+}
+function addLog(level, text) {
+  const d = document.createElement('div');
+  d.className = 'log-' + level;
+  d.textContent = new Date().toLocaleTimeString() + ' [' + level + '] ' + text;
+  const logs = $('logs');
+  logs.appendChild(d);
+  logs.scrollTop = logs.scrollHeight;
+}
+
+// ---------- Service worker ----------
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js', { scope: '/' })
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => {
+      if (!navigator.serviceWorker.controller && !sessionStorage.getItem('swReloaded')) {
+        sessionStorage.setItem('swReloaded', '1');
+        location.reload();
+      }
+    })
+    .catch((e) => addLog('error', 'Service worker failed: ' + e.message));
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'missing') onMissing(e.data);
+  });
+} else {
+  addLog('error', 'Service workers are not supported in this browser.');
+}
+
+window.addEventListener('message', (e) => {
+  const d = e.data;
+  if (!d || !d.__inspector || e.source !== $('preview').contentWindow) return;
+  addLog(d.level, d.text);
+});
+
+// ---------- Download site into a chosen folder ----------
+function showPage(p) {
+  $('preview').src = keyFor(p);
+}
+function reloadPreview() {
+  try { $('preview').contentWindow.location.reload(); } catch (e) { $('preview').src = $('preview').src; }
+}
+
+let runId = 0, lastMissingAt = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Wait until the preview has stopped requesting files that are not there.
+async function settle() {
+  const start = Date.now();
+  while (Date.now() - Math.max(start, lastMissingAt) < 3000 && Date.now() - start < 30000) await sleep(500);
+}
+
+async function writeToFolder(dir) {
+  const cache = await caches.open(CACHE);
+  let n = 0;
+  for (const req of await cache.keys()) {
+    const p = new URL(req.url).pathname;
+    if (!p.startsWith(PREFIX)) continue;
+    const parts = decodeURIComponent(p.slice(PREFIX.length)).split('/').filter((x) => x && x !== '.' && x !== '..');
+    if (!parts.length) continue;
+    const res = await cache.match(req);
+    let d = dir;
+    for (const seg of parts.slice(0, -1)) d = await d.getDirectoryHandle(seg, { create: true });
+    const fh = await d.getFileHandle(parts[parts.length - 1], { create: true });
+    const w = await fh.createWritable();
+    await w.write(await res.blob());
+    await w.close();
+    n++;
+  }
+  addLog('info', 'Saved ' + n + ' files to the folder.');
+}
+
+async function startDownload() {
+  if (!window.showDirectoryPicker) { addLog('error', 'This browser cannot save to a folder. Use Chrome or Edge.'); return; }
+  const base = setRef($('ref').value.trim());
+  if (!base) { addLog('error', 'Enter a valid site URL.'); return; }
+
+  // Ask for the folder first, while the click is still fresh.
+  let dir;
+  try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); }
+  catch (e) { addLog('warn', 'No folder chosen.'); return; }
+
+  const id = ++runId;
+  $('go').disabled = true;
+  try {
+    if ('serviceWorker' in navigator) await navigator.serviceWorker.ready;
+    await caches.delete(CACHE);
+    const cache = await caches.open(CACHE);
+    refBase = base;
+    await saveConfig();
+    missing.clear();
+    renderMissing();
+
+    // The page the link points to.
+    let entryUrl = new URL($('ref').value.trim());
+    const last = entryUrl.pathname.split('/').pop();
+    const local = last.includes('.') ? decodeURIComponent(last) : 'index.html';
+    addLog('info', 'Fetching ' + entryUrl.href);
+    const res = await fetch('/proxy?url=' + encodeURIComponent(entryUrl.href) + '&dest=document&accept=' + encodeURIComponent('text/html,*/*;q=0.8'));
+    if (!res.ok) { addLog('error', 'Could not fetch the page (HTTP ' + res.status + ').'); return; }
+    await cache.put(keyFor(local), new Response(await res.blob(), { headers: { 'Content-Type': mime(local) } }));
+
+    // Load it so the files it needs get requested, then fetch what is missing.
+    showPage(local);
+    for (let round = 0; round < 6; round++) {
+      await settle();
+      if (id !== runId) return;
+      const pending = [...missing.values()].filter((e) => e.status === 'missing');
+      if (!pending.length) break;
+      let next = 0;
+      await Promise.all(Array.from({ length: 5 }, async () => {
+        while (next < pending.length) await recover(pending[next++]);
+      }));
+      if (!pending.some((e) => e.status === 'recovered')) break;
+      reloadPreview();
+    }
+    await writeToFolder(dir);
+  } catch (e) {
+    addLog('error', 'Failed: ' + e.message);
+  } finally {
+    $('go').disabled = false;
+  }
+}
+$('go').onclick = startDownload;
+$('reload').onclick = reloadPreview;
+$('ref').addEventListener('keydown', (e) => { if (e.key === 'Enter') startDownload(); });
+
+// ---------- Console ----------
+$('toggleConsole').onclick = () => { $('console').hidden = !$('console').hidden; };
+$('clearLogs').onclick = () => { $('logs').textContent = ''; };
+
+// ---------- Site URL ----------
+function setRef(input) {
+  let u;
+  try { u = new URL(input); } catch { return null; }
+  if (!u.pathname.endsWith('/')) {
+    const last = u.pathname.split('/').pop();
+    if (last.includes('.')) u = new URL('.', u);
+    else u.pathname += '/';
+  }
+  return u.href;
+}
+// ---------- Missing dependencies ----------
+function onMissing(d) {
+  if (typeof d.local !== 'string' || missing.has(d.local)) return;
+  lastMissingAt = Date.now();
+  missing.set(d.local, {
+    local: d.local,
+    absolute: !!d.absolute,
+    referrerLocal: d.referrerLocal || '',
+    status: 'missing',
+    from: '',
+  });
+  addLog('warn', 'Missing file requested: ' + d.local + (d.referrerLocal ? ' (from ' + d.referrerLocal + ')' : ''));
+  renderMissing();
+}
+
+const IMG = ['image', 'image/*,*/*;q=0.8'];
+const REQ = {
+  js: ['script', '*/*'], mjs: ['script', '*/*'],
+  wasm: ['empty', 'application/wasm,*/*'],
+  css: ['style', 'text/css,*/*;q=0.1'],
+  json: ['empty', 'application/json,*/*;q=0.8'],
+  png: IMG, jpg: IMG, jpeg: IMG, gif: IMG, webp: IMG, svg: IMG,
+};
+function requestType(local) {
+  const [dest, accept] = REQ[(local.split('.').pop() || '').toLowerCase()] || ['empty', '*/*'];
+  return '&dest=' + dest + '&accept=' + encodeURIComponent(accept);
+}
+
+function candidates(entry) {
+  const enc = entry.local.split('/').map(encodeURIComponent).join('/');
+  const list = [];
+  if (entry.absolute) {
+    list.push(new URL('/' + enc, refBase).href);  // host root, as the original site would resolve it
+    list.push(new URL(enc, refBase).href);        // relative to the reference folder
+  } else {
+    if (entry.referrerLocal) {
+      const refDoc = new URL(entry.referrerLocal.split('/').map(encodeURIComponent).join('/'), refBase);
+      list.push(new URL(enc, refDoc).href);       // relative to the requesting file
+    }
+    list.push(new URL(enc, refBase).href);
+  }
+  return [...new Set(list)];
+}
+
+async function recover(entry) {
+  if (!refBase) { addLog('error', 'Set a reference URL first.'); return false; }
+  const cache = await caches.open(CACHE);
+  const key = keyFor(entry.local);
+  if (await cache.match(key)) { entry.status = 'recovered'; renderMissing(); return true; }
+
+  entry.status = 'recovering';
+  renderMissing();
+
+  let sawMissing = false, sawBlocked = false, found = null, lastDetail = '';
+  for (const url of candidates(entry)) {
+    addLog('info', 'Fetching ' + url);
+    try {
+      const res = await fetch('/proxy?url=' + encodeURIComponent(url) + requestType(entry.local));
+      if (res.ok) {
+        const ct = res.headers.get('content-type') || '';
+        // Many sites return an HTML page for unknown paths; treat that as not found.
+        if (ct.includes('text/html') && !/\.html?$/i.test(entry.local)) { sawMissing = true; continue; }
+        found = { res, url };
+        break;
+      }
+      lastDetail = 'HTTP ' + res.status + (res.status !== 404 ? ' ' + (await res.text()).slice(0, 120) : '');
+      if (res.status === 404) sawMissing = true; else sawBlocked = true;
+    } catch (e) {
+      lastDetail = e.message;
+      sawBlocked = true;
+    }
+  }
+
+  if (found) {
+    await cache.put(key, new Response(await found.res.blob(), { headers: { 'Content-Type': mime(entry.local) } }));
+    entry.status = 'recovered';
+    entry.from = found.url;
+    addLog('info', 'Recovered ' + entry.local + ' from ' + found.url);
+  } else {
+    entry.status = sawBlocked && !sawMissing ? 'unreachable' : 'not-found';
+    entry.detail = lastDetail;
+    addLog(entry.status === 'not-found' ? 'warn' : 'error', (entry.status === 'not-found' ? 'Not found on reference site: ' : 'Could not check: ') + entry.local + (lastDetail ? ' (' + lastDetail + ')' : ''));
+  }
+  renderMissing();
+  return found !== null;
+}
+
+function renderMissing() {
+  const ul = $('missing');
+  ul.textContent = '';
+  for (const entry of missing.values()) {
+    const li = document.createElement('li');
+
+    const name = document.createElement('div');
+    name.textContent = entry.local;
+    li.appendChild(name);
+
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = entry.referrerLocal ? 'requested by ' + entry.referrerLocal : 'requested by unknown file';
+    li.appendChild(sub);
+
+    const st = document.createElement('div');
+    st.className = 'st ' + entry.status;
+    const labels = {
+      missing: 'Missing',
+      recovering: 'Recovering...',
+      recovered: 'Recovered' + (entry.from ? ' from ' + entry.from : ''),
+      'not-found': 'Not found on reference site',
+      unreachable: 'Could not check (blocked or unreachable)',
+    };
+    st.textContent = (labels[entry.status] || entry.status) + (entry.status === 'unreachable' && entry.detail ? ' (' + entry.detail + ')' : '');
+    li.appendChild(st);
+
+    ul.appendChild(li);
+  }
+  $('missingTitle').textContent = 'Missing dependencies (' + missing.size + ')';
+}
+</script>
+</body>
+</html>

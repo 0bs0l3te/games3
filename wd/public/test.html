@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inspector test</title>
+<style>
+body{font:14px system-ui,sans-serif;background:#1e1e1e;color:#ddd;margin:0;padding:16px}
+input{width:100%;padding:8px;font:inherit;background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:4px;box-sizing:border-box}
+button{margin-top:8px;padding:8px 14px;font:inherit;font-weight:600;background:#c9a227;border:0;border-radius:4px;cursor:pointer}
+pre{white-space:pre-wrap;font:12px ui-monospace,monospace;background:#121212;padding:10px;border-radius:4px;margin-top:12px;min-height:200px}
+</style>
+</head>
+<body>
+<h3>Inspector test</h3>
+<input id="ref" value="https://iw4browse.iw4b.workers.dev/">
+<button id="run">Run tests</button>
+<pre id="out">Press Run tests.</pre>
+<script>
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += '\n' + s; };
+const preview = (buf) => {
+  const bytes = new Uint8Array(buf).slice(0, 60);
+  let s = '';
+  for (const b of bytes) s += b >= 32 && b < 127 ? String.fromCharCode(b) : '.';
+  return s;
+};
+
+async function probe(label, url, dest, accept) {
+  log('\n[' + label + ']');
+  try {
+    const res = await fetch('/proxy?url=' + encodeURIComponent(url) + '&dest=' + dest + '&accept=' + encodeURIComponent(accept));
+    const buf = await res.arrayBuffer();
+    const ct = res.headers.get('content-type') || '(none)';
+    log('status: ' + res.status);
+    log('content-type: ' + ct);
+    log('bytes: ' + buf.byteLength);
+    log('starts with: ' + preview(buf));
+    if (res.status === 404) log('verdict: NOT FOUND on reference (check the URL path)');
+    else if (!res.ok) log('verdict: BLOCKED or ERROR from proxy (status ' + res.status + ')');
+    else if (ct.includes('text/html') && !/\.html?$/i.test(url)) log('verdict: reference returned an HTML page, not the file');
+    else log('verdict: OK');
+    return buf;
+  } catch (e) {
+    log('verdict: proxy request failed: ' + e.message);
+  }
+}
+
+document.getElementById('run').onclick = async () => {
+  out.textContent = 'Running...';
+  const ref = document.getElementById('ref').value.trim().replace(/\/?$/, '/');
+
+  log('[1] service worker');
+  if (!('serviceWorker' in navigator)) log('verdict: not supported');
+  else if (navigator.serviceWorker.controller) log('verdict: OK, controlling this page');
+  else log('verdict: NOT controlling this page. Reload this page once.');
+
+  log('\n[2] reference file in preview folder');
+  try {
+    const r = await fetch('/play/dist/iw4l.js');
+    log('/play/dist/iw4l.js status: ' + r.status + (r.status === 200 ? ' (present)' : ' (missing, recover it)'));
+  } catch (e) { log('/play/dist/iw4l.js failed: ' + e.message); }
+
+  await probe('3 proxy: dist/iw4l.js', ref + 'dist/iw4l.js', 'script', '*/*');
+
+  const wasm = await probe('4 proxy: dist/iw4l_bg.wasm', ref + 'dist/iw4l_bg.wasm', 'empty', 'application/wasm,*/*');
+  if (wasm) {
+    const magic = new Uint8Array(wasm).slice(0, 4);
+    log(magic[0] === 0 && magic[1] === 0x61 && magic[2] === 0x73 && magic[3] === 0x6d
+      ? 'wasm magic: OK' : 'wasm magic: NOT a wasm file');
+  }
+
+  log('\n[5] direct browser fetch to reference (no proxy)');
+  try {
+    const r = await fetch(ref + 'dist/iw4l.js', { mode: 'cors' });
+    log('status: ' + r.status + ' (direct access works)');
+  } catch (e) {
+    log('blocked: ' + e.message + ' (expected; the proxy is needed)');
+  }
+
+  log('\n[6] cache');
+  try {
+    const cache = await caches.open('inspector-files');
+    const keys = (await cache.keys()).map((r) => new URL(r.url).pathname);
+    log('files in folder: ' + keys.length);
+    keys.slice(0, 20).forEach((k) => log('  ' + k));
+    if (keys.length > 20) log('  ...');
+  } catch (e) { log('cache error: ' + e.message); }
+
+  log('\nDone. Send this text back.');
+};
+</script>
+</body>
+</html>
