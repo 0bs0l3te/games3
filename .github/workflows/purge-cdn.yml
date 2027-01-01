@@ -1,0 +1,29 @@
+name: purge jsdelivr cache
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: purge changed files
+        run: |
+          for f in $(git diff --name-only HEAD~1 HEAD | grep -E '\.(js|html|json)$|\.part[0-9]+$' || true); do
+            echo "purging $f"
+            curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/$f"
+            echo
+            curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}/$f"
+            echo
+          done
+      - name: purge spr index and engine
+        run: |
+          for f in spr/index.html spr/spore.js spr/sporeweb_a3337298.js; do
+            curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/$f"
+            echo
+            curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}/$f"
+            echo
+          done
